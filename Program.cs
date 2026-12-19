@@ -1,12 +1,9 @@
 ﻿using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Net.Http;
 using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Data.Xml.Dom;
@@ -21,13 +18,58 @@ namespace Timeular
 
     public class JsonConfig
     {
-        public string api_user;
-        public string api_token;
-        public string api_host;
-        public string default_activity_id;
-        public string[] sides;
+        // Zoho OAuth2 (Self Client from https://api-console.zoho.com) - see README
+        public string client_id;
+        public string client_secret;
+        public string refresh_token;
+        // data-center specific base URLs (.com / .eu / .in / .com.au / .jp ...)
+        public string accounts_url = "https://accounts.zoho.com";
+        public string projects_api_url = "https://projectsapi.zoho.com/api/v3";
+        public string portal_id;
+        // your Zoho Projects user id (zpuid) - time logs are recorded for this user
+        public string owner_zpuid;
+        // "timelog" (default) or "timer"
+        public string tracking_mode = ZohoTimeTracker.ModeTimelog;
+        // "Billable" or "Non Billable"
+        public string bill_status = "Billable";
+        public int min_duration_seconds = 60;
+        public double max_duration_hours = 8;
+        // index 0 = resting in base (null), 1..8 = die sides
+        public SideConfig[] sides;
         public string start_script;
         public string stop_script;
+
+        /// <summary>Returns a description of the first problem found, or null if the config is usable.</summary>
+        public string Validate()
+        {
+            if (IsPlaceholder(client_id)) return "client_id is missing";
+            if (IsPlaceholder(client_secret)) return "client_secret is missing";
+            if (IsPlaceholder(refresh_token)) return "refresh_token is missing";
+            if (IsPlaceholder(portal_id)) return "portal_id is missing";
+            if (IsPlaceholder(owner_zpuid)) return "owner_zpuid is missing";
+            if (IsPlaceholder(accounts_url) || IsPlaceholder(projects_api_url)) return "accounts_url / projects_api_url is missing";
+            if (tracking_mode != ZohoTimeTracker.ModeTimelog && tracking_mode != ZohoTimeTracker.ModeTimer)
+                return "tracking_mode must be \"timelog\" or \"timer\"";
+            if (bill_status != "Billable" && bill_status != "Non Billable")
+                return "bill_status must be \"Billable\" or \"Non Billable\"";
+            if (sides == null || !sides.Any(s => s != null && s.IsMapped)) return "no side is mapped to a Zoho task";
+            for (int i = 0; i < sides.Length; i++)
+            {
+                if (sides[i] == null) continue;
+                bool hasProject = !string.IsNullOrWhiteSpace(sides[i].project_id);
+                bool hasTask = !string.IsNullOrWhiteSpace(sides[i].task_id);
+                if ((hasProject && IsPlaceholder(sides[i].project_id)) || (hasTask && IsPlaceholder(sides[i].task_id)))
+                    return "side " + i + " still contains a placeholder project_id/task_id";
+                if (hasProject != hasTask)
+                    return "side " + i + " needs both project_id and task_id (or neither)";
+            }
+            return null;
+        }
+
+        private static bool IsPlaceholder(string value)
+        {
+            return string.IsNullOrWhiteSpace(value) || value.StartsWith("YOUR_", StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     internal class Program
@@ -48,12 +90,8 @@ namespace Timeular
         private static DeviceInformation device;
         private static BluetoothLEDevice bleDevice;
 
-        private static string apiToken;
-        private static string apiHost;
-        private static string[] sides;
-        private static HttpClient http;
-        private static string lastTimesheet = null;
-        private static DateTime lastStart = DateTime.UtcNow;
+        // time tracking backend (Zoho Projects); all backend logic lives behind this interface
+        private static ITimeTracker tracker;
         private static string startScript;
         private static string stopScript;
         private static string scriptPath;
@@ -66,42 +104,73 @@ namespace Timeular
             // using SpecialFolder.Personal since it's easier to find than ApplicationFolder
             string configPath = System.Environment.GetFolderPath(System.Environment.SpecialFolder.Personal);
             scriptPath = configPath;
+            Log.Init(configPath);
             string fileName = "timeular.json";
+            string templateFileName = "timeular.sample.json";
             string configFileName = Path.Combine(configPath, fileName);
 
             // check if config file exists
             if (File.Exists(configFileName))
             {
-                string jsonString = File.ReadAllText(configFileName);
-                JsonConfig settings = JsonConvert.DeserializeObject<JsonConfig>(jsonString);
-                apiToken = settings.api_token;
-                if (apiToken == "" || apiToken is null)
+                JsonConfig settings = null;
+                string problem;
+                try
+                {
+                    string jsonString = File.ReadAllText(configFileName);
+                    settings = JsonConvert.DeserializeObject<JsonConfig>(jsonString);
+                    problem = settings == null ? "the file is empty" : settings.Validate();
+                }
+                catch (JsonException e)
+                {
+                    problem = "the file is not valid JSON: " + e.Message;
+                }
+                if (problem != null)
                 {
                     Console.WriteLine("Please edit the the config file: " + configFileName);
+                    Console.WriteLine("Problem: " + problem);
                     Console.ReadKey();
                     Environment.Exit(1);
                 }
-                apiHost = settings.api_host;
-                sides = settings.sides;
                 startScript = settings.start_script;
                 stopScript = settings.stop_script;
+                tracker = ZohoTimeTracker.Create(new ZohoTrackerOptions
+                {
+                    ClientId = settings.client_id.Trim(),
+                    ClientSecret = settings.client_secret.Trim(),
+                    RefreshToken = settings.refresh_token.Trim(),
+                    AccountsUrl = settings.accounts_url.Trim(),
+                    ProjectsApiUrl = settings.projects_api_url.Trim(),
+                    PortalId = settings.portal_id.Trim(),
+                    OwnerZpuid = settings.owner_zpuid.Trim(),
+                    TrackingMode = settings.tracking_mode,
+                    BillStatus = settings.bill_status,
+                    MinDurationSeconds = settings.min_duration_seconds,
+                    MaxDurationHours = settings.max_duration_hours,
+                    Sides = settings.sides,
+                    DataDirectory = configPath,
+                }, ShowMessage);
             }
             // copy template config file otherwise
             else
             {
                 Directory.SetCurrentDirectory(AppDomain.CurrentDomain.BaseDirectory);
-                File.Copy(fileName, configFileName);
+                File.Copy(templateFileName, configFileName);
                 Console.WriteLine("Please edit the the config file: " + configFileName);
                 Console.ReadKey();
                 Environment.Exit(1);
             }
 
-            http = new HttpClient();
-            // Kimai API Authentication
-            http.DefaultRequestHeaders.Add("Authorization", "Bearer " + apiToken);
-
             // Initialize what's the state in the time tracking application
-            GetActiveTimesheet();
+            // (restores an open time segment / adopts a running Zoho timer, validates the side mapping)
+            try
+            {
+                orientation = await tracker.InitializeAsync();
+            }
+            catch (Exception e)
+            {
+                Log.Error("Could not initialise Zoho time tracking", e);
+                ShowMessage("Timeular ERROR", "Could not initialise Zoho time tracking!!!");
+            }
 
             // Prepare the BLE watcher
             string[] requestedProperties = { "System.Devices.Aep.DeviceAddress", "System.Devices.Aep.IsConnected" };
@@ -292,26 +361,45 @@ namespace Timeular
 
         private static async void CheckOrientationChanged(int current_orientation, int old_orientation)
         {
+            // remember when the flip happened before awaiting anything (battery read, network)
+            DateTime flippedAt = DateTime.Now;
             await CheckBatteryLevel();
             if (current_orientation != old_orientation)
             {
-                if (current_orientation >= 1 && current_orientation <= 8)
+                // the tracker decides: sides 1..8 mapped => track, 1..8 unmapped / base => stop tracking
+                SideChange change;
+                try
                 {
-                    // start tracking with the new tracker device position
-                    if (sides.Length > current_orientation && sides[current_orientation] != "" && sides[current_orientation] != null)
-                        StartTimesheet(sides[current_orientation]);
-                    else
-                        ShowMessage("Timeular", "No task assigned to side: " + current_orientation.ToString());
+                    change = await tracker.OnSideChangedAsync(current_orientation, flippedAt);
+                }
+                catch (Exception e)
+                {
+                    Log.Error("Updating Zoho time tracking for side " + current_orientation + " failed", e);
+                    ShowMessage("Timeular ERROR", "Could not update Zoho time tracking!!!");
+                    return;
+                }
+
+                // run optional external scripts: stop (if something was tracked), then start
+                if (change.StoppedPrevious) RunScript(stopScript);
+                if (change.Kind == SideKind.Mapped)
+                {
+                    // passing the task (PROJECT_ID.TASK_ID) as first argument
+                    if (change.Started) RunScript(startScript, change.Side.project_id + "." + change.Side.task_id);
+                }
+                else if (change.Kind == SideKind.Unmapped)
+                {
+                    ShowMessage("Timeular", "No task assigned to side: " + current_orientation.ToString());
                 }
                 else
                 {
-                    // tracker device is at its base, whatever got tracked by the application is to be stopped
-                    StopTimesheet(lastTimesheet);
+                    // tracker device is at its base, whatever got tracked by the application has been stopped
                     ShowMessage("Timeular", "Not tracking. Tracker is in its base.");
                 }
             }
             else
             {
+                // the device confirms the side we were already tracking (e.g. after a restart or reconnect)
+                tracker.ConfirmSide(current_orientation);
                 // tracker is in it's base and application is not tracking anything
                 if (current_orientation == 0 || current_orientation == 9)
                     ShowMessage("Timeular", "Not tracking. Flip your tracker to get started!");
@@ -322,173 +410,34 @@ namespace Timeular
         public static void ShowMessage(string title, string message)
         {
             // XAML string for displaying message in toast window
+            // (escaped: Zoho task names may contain characters like '&' that would break the XML)
             string toastXmlString =
-            $@"<toast><visual><binding template='ToastGeneric'><text>{title}</text><text>{message}</text></binding></visual></toast>";
+            $@"<toast><visual><binding template='ToastGeneric'><text>{System.Security.SecurityElement.Escape(title)}</text><text>{System.Security.SecurityElement.Escape(message)}</text></binding></visual></toast>";
 
-            // create XML from string
-            var xmlDoc = new XmlDocument();
-            xmlDoc.LoadXml(toastXmlString);
-            var toastNotification = new ToastNotification(xmlDoc);
-
-            // display notification
-            ToastNotifier toastNotifier = ToastNotificationManager.CreateToastNotifier();
-            toastNotifier.Show(toastNotification);
-            Console.WriteLine(title + ": " + message);
-        }
-        private static async void GetActiveTimesheet()
-        {
-            // get active activity from Kimai
             try
             {
-                HttpResponseMessage response = await http.GetAsync(apiHost + "/api/timesheets/active");
-                response.EnsureSuccessStatusCode();
-                // response is JSON
-                var json = await response.Content.ReadAsStringAsync();
-                // JToken can take care of objects and arrays
-                JToken res = JToken.Parse(json);
-                if (res.HasValues)
-                {
-                    // check if the current activity's project ID is in our list of sides
-                    orientation = Array.FindIndex(sides, x => x.ToString() == res[0]["project"]["id"].ToString() + '.' + res[0]["activity"]["id"].ToString() );
-                    // track the current timesheet's ID in lastTimesheet as it's required when stopping/modifying an activity
-                    lastTimesheet = res[0]["id"].ToString();
-                    lastStart = (DateTime)res[0]["begin"];
-                    ShowMessage("Timeular", "Currently Tracking " + res[0]["project"]["customer"]["name"].ToString() +": " + res[0]["project"]["name"].ToString() + " (" + res[0]["activity"]["name"].ToString() + ")");
-                }
+                // create XML from string
+                var xmlDoc = new XmlDocument();
+                xmlDoc.LoadXml(toastXmlString);
+                var toastNotification = new ToastNotification(xmlDoc);
+
+                // display notification
+                ToastNotifier toastNotifier = ToastNotificationManager.CreateToastNotifier();
+                toastNotifier.Show(toastNotification);
             }
-            catch (HttpRequestException e)
+            catch (Exception e)
             {
-                ShowMessage("Timeular ERROR", "Could not read current activity!!!");
-                Console.WriteLine("Error :" + e.Message);
+                // a failing toast must never break time tracking
+                Log.Warn("Could not show toast: " + e.Message);
             }
-        }
-        private static async void StartTimesheet(string activity)
-        {
-            // run optional external script, passing the activity (PROJECT_ID.ACTIVITY_ID) as first argument
-            RunScript(startScript, activity);
-
-            // stop previous activity
-            if ( !(lastTimesheet is null) ) { StopTimesheet(lastTimesheet); }
-
-            int retryCount = 0;
-            string data;
-            HttpResponseMessage response = null;
-
-            // try to start activity up to 3 times -
-            // sometimes it fails with "Cannot stop running timesheet" error due to async processing
-            while ( ( response is null || !response.IsSuccessStatusCode ) && retryCount < 3)
-            {
-                if ( retryCount++ > 1)
-                {
-                    Thread.Sleep(1000);
-                }
-                string[] ts = activity.Split('.');
-                // create a new activity in Kimai for the project matching the tracker's current side
-                data = "{\"begin\":\"" + DateTime.Now.ToString("s") + "\",\"project\":" + ts[0] + ",\"activity\":" + ts[1] + "}";
-                response = await http.PostAsync(apiHost + "/api/timesheets", new StringContent(data, System.Text.Encoding.UTF8, "application/json"));
-
-                //Console.WriteLine("Debug (" + retryCount.ToString() + "): " + data );
-
-            }
-            if ( ! response.IsSuccessStatusCode )
-            {
-                var json = await response.Content.ReadAsStringAsync();
-                Console.WriteLine("Error " + response.StatusCode.ToString() + ": " + json.ToString());
-                ShowMessage("Timeular ERROR", "Could not start activity!!! ");
-            }
-            else
-            {
-                // the activity ID could be read from the output, but calling GetActiveTimesheet for showing the message about the current project instead
-                // ("customer" is not part of the above response)
-                GetActiveTimesheet();
-            }
-        }
-        private static async void StopTimesheet(string timesheet)
-        {
-            if (timesheet != null)
-            {
-                // run optional external script - called before any await,
-                // so it is launched before StartTracking.cmd when switching sides
-                RunScript(stopScript);
-
-                // if the previous time entry is shorter than 60s, delete it
-                if (DateTime.Now.Subtract(lastStart).TotalSeconds < 60)
-                {
-                    DeleteTimesheet(timesheet);
-                }
-                else
-                {
-                    // stop activity in Kimai referenced by timesheet
-                    // PATCH is not available in this .net core
-                    HttpRequestMessage request = new HttpRequestMessage(new HttpMethod("PATCH"), apiHost + "/api/timesheets/" + timesheet + "/stop")
-                    {
-                        Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json")
-                    };
-                    HttpResponseMessage response = await http.SendAsync(request);
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        // sometime a task cannot be stopped, e.g. if the duration exceeded the maximum duration
-                        var json = await response.Content.ReadAsStringAsync();
-                        JToken res = JToken.Parse(json);
-                        res = res.SelectToken("errors.children.duration.errors", errorWhenNoMatch: false);
-                        if (res != null)
-                        {
-                            TimeSpan ts = TimeSpan.Parse("8:00");
-                            if (Regex.IsMatch(res[0].ToString(), @"\d{1,2}:\d{2}"))
-                            {
-                                Match timeString = Regex.Match(res[0].ToString(), @"\d{1,2}:\d{2}");
-                                ts = TimeSpan.Parse(timeString.ToString());
-                            }
-
-                            // PATCH is not available in this .net core
-                            request = new HttpRequestMessage(new HttpMethod("PATCH"), apiHost + "/api/timesheets/" + timesheet)
-                            {
-                                Content = new StringContent("{\"end\":\"" + lastStart.Add(ts).ToString("s") + "\"}", System.Text.Encoding.UTF8, "application/json")
-                            };
-                            response = await http.SendAsync(request);
-                            if (!response.IsSuccessStatusCode)
-                            {
-                                json = await response.Content.ReadAsStringAsync();
-                                ShowMessage("Timeular ERROR", "Could not modify previous activity!!!");
-                                Console.WriteLine("Error " + response.StatusCode.ToString() + ": " +  json.ToString());
-                            }
-                            else
-                            {
-                                ShowMessage("Timeular NOTICE", "Stopping previous activity after " + ts.TotalHours.ToString() + "h");
-                            }
-                        }
-                        else
-                        {
-                            ShowMessage("Timeular ERROR", "Could not stop activity!!!");
-                            Console.WriteLine("Error :" + json.ToString());
-                        }
-                    }
-                }
-            }
-            // after stopping/deleting an activity unset the lastTimesheet property
-            lastTimesheet = null;
-
-        }
-        private static async void DeleteTimesheet(string timesheet)
-        {
-            if (timesheet != null)
-            {
-                // delete activity in Kimai referenced by timesheet
-                HttpResponseMessage response = await http.DeleteAsync(apiHost + "/api/timesheets/" + timesheet);
-                if (!response.IsSuccessStatusCode)
-                {
-                    var json = await response.Content.ReadAsStringAsync();
-                    ShowMessage("Timeular ERROR", "Could not delete activity!!!");
-                    Console.WriteLine("Error " + response.StatusCode.ToString() + ": " + json.ToString());
-                }
-            }
+            Console.WriteLine(title + ": " + message);
         }
         private static void RunScript(string scriptName, string arguments = "")
         {
             // scripts are optional - silently skip if not present
             if (scriptName is null || scriptName == "") return;
             string script = Path.Combine(scriptPath, scriptName);
-            Console.WriteLine("Error : " + script );
+            Console.WriteLine("Script : " + script );
             if (!File.Exists(script)) return;
 
             try

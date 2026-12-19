@@ -1,0 +1,37 @@
+{
+  "_comment": "Copy of this file lives in your Documents folder as timeular.json. Never commit real credentials. See README.md.",
+
+  "client_id": "YOUR_CLIENT_ID",
+  "client_secret": "YOUR_CLIENT_SECRET",
+  "refresh_token": "YOUR_REFRESH_TOKEN",
+
+  "_comment_urls": "Data-center specific. .com shown; for EU use https://accounts.zoho.eu and https://projectsapi.zoho.eu/api/v3 (likewise .in, .com.au, .jp)",
+  "accounts_url": "https://accounts.zoho.com",
+  "projects_api_url": "https://projectsapi.zoho.com/api/v3",
+
+  "portal_id": "YOUR_PORTAL_ID",
+  "_comment_owner": "Your Zoho Projects user id (zpuid): the \"id\" of your entry in GET {projects_api_url}/portal/{portal_id}/users",
+  "owner_zpuid": "YOUR_ZPUID",
+
+  "_comment_mode": "tracking_mode: \"timelog\" (default, posts a finished time log when you flip away) or \"timer\" (runs a live Zoho timer)",
+  "tracking_mode": "timelog",
+  "bill_status": "Billable",
+  "min_duration_seconds": 60,
+  "max_duration_hours": 8,
+
+  "_comment_sides": "index 0 = resting in base (keep null), index 1..8 = die sides. Unused sides: null. portal_id per side is optional (overrides the global one).",
+  "sides": [
+    null,
+    { "label": "Side 1", "project_id": "YOUR_PROJECT_ID", "task_id": "YOUR_TASK_ID" },
+    { "label": "Side 2", "project_id": "", "task_id": "" },
+    { "label": "Side 3", "project_id": "", "task_id": "" },
+    { "label": "Side 4", "project_id": "", "task_id": "" },
+    { "label": "Side 5", "project_id": "", "task_id": "" },
+    { "label": "Side 6", "project_id": "", "task_id": "" },
+    { "label": "Side 7", "project_id": "", "task_id": "" },
+    { "label": "Side 8", "project_id": "", "task_id": "" }
+  ],
+
+  "start_script": "StartTracking.cmd",
+  "stop_script": "StopTracking.cmd"
+}

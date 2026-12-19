@@ -348,3 +348,9 @@ MigrationBackup/
 
 # Ionide (cross platform F# VS Code tools) working folder
 .ionide/
+
+# Timeular-Zoho: real config holds OAuth credentials - only timeular.sample.json is committed.
+# (At runtime the app uses Documents\timeular.json; these entries guard against copies in the repo.)
+/timeular.json
+timeular.state.json
+timeular-failed.log
